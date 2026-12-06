@@ -28,9 +28,10 @@ Not supported:
   **green** otherwise. A bolt on its edge means it's charging. The percentage is shown next to it.
 - Updates the moment you plug in, unplug, or the level changes. The dongle pushes those events, and the app
   listens for them.
-- If the dongle stops answering (it can get stuck after the Mac sleeps), the app reconnects it once by itself.
-  This is the same as unplugging it and plugging it back in. If that doesn't help, the icon shows a warning
-  and the menu says to replug it.
+- If the dongle stops answering battery requests, the icon shows a warning and the menu says
+  "Battery unavailable — replug the dongle". The mouse itself keeps working: moving it only needs a one-way
+  link, while battery needs the dongle to get a reply from the mouse. When this happens, Keychron's own
+  launcher usually can't connect either. "Reconnect dongle" in the menu reconnects it by hand.
 - Menu: status line · Reconnect dongle · Quit.
 - Adds itself to Login Items on first launch. Turn that off in System Settings → General → Login Items.
 - Opening the app while it's running quits it, so Spotlight works as an on/off toggle.
@@ -77,7 +78,9 @@ by watching launcher.keychron.com:
 
 The app reads the battery at launch, when you open the menu, 5 s after the Mac wakes, and every 15 minutes as
 a fallback. Between those reads it relies on the pushed `0x54` reports. When a read gets no answer, it
-re-enumerates the dongle through IOKit's `USBDeviceReEnumerate`, which doesn't need root, and tries again.
+shows the warning. "Reconnect dongle" re-enumerates the dongle through IOKit's `USBDeviceReEnumerate`, which
+doesn't need root. It doesn't run automatically, because it didn't fix a dongle that had stopped answering and it
+drops the mouse for about a second.
 
 ## Credits
 

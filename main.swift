@@ -4,7 +4,8 @@
 // reply starts 51 06. Reply: [2] 01 = ok, [4..5] mouse vendor id (LE, 3434), [6..7] mouse product id (LE, names
 // the model), [11] battery %, [12] 01 = charging. Model table + the ok/vendor checks: Wireless-Device-Battery-
 // Monitor (github.com/krisgfx9/Wireless-Device-Battery-Monitor, src/drivers/keychron.cpp, "PollLegacy").
-// If the dongle stalls (seen after sleep), re-enumerate it once (= replug), retry after 3 s, else warn.
+// If the dongle stops answering (seen 6-Dec: even launcher.keychron.com could not connect while the mouse kept working),
+// show a warning. No automatic re-enumerate: it did not help and dropped the mouse for ~1 s on every poll.
 // `MouseBattery --read` prints one reading and exits (CLI check).
 import AppKit
 import IOKit.hid
@@ -140,7 +141,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Event-driven: the dongle pushes input report 0x54 `54 e2 01 01 <state> <pct> …` whenever charging state or %
     // changes (state 00 = on battery, 01 = charging, 02 = brief transition on unplug; seen 6-Dec). A manager-level
-    // callback keeps working across replug / re-enumerate. The polled reads stay as a fallback + stuck-dongle check.
+    // callback keeps working across replug / re-enumerate. The polled reads stay as a fallback + "not answering" check.
     let listener = IOHIDManagerCreate(kCFAllocatorDefault, 0)
     func listen() {
         IOHIDManagerSetDeviceMatchingMultiple(listener, dongleMatch)
@@ -166,7 +167,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func reconnectNow() { reconnect() }
 
-    func refresh(allowReconnect: Bool = true) {
+    func refresh() {
         guard !reconnecting else { return }
         switch readBattery() {
         case .ok(let p, let charging, let m):
@@ -175,7 +176,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .noDongle:
             warn("Keychron Link dongle not found")
         case .noReply:
-            if allowReconnect { reconnect() } else { warn("Dongle stuck — replug") }
+            warn("Battery unavailable — replug the dongle")
         }
     }
 
@@ -185,7 +186,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DONGLE_PIDS.forEach { _ = reenumerateUSB(Int32(VID), Int32($0)) } // only the plugged-in one exists
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             self.reconnecting = false
-            self.refresh(allowReconnect: false)
+            self.refresh()
         }
     }
 
