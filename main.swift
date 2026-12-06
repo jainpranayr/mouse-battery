@@ -1,21 +1,37 @@
-// Mouse Battery: menu-bar battery for the Keychron M6 over its 2.4G "Keychron Link" dongle (3434:d031).
-// Protocol (verified against launcher.keychron.com, 6-Dec): feature report 0x51 [06, 0…], then get 0x51
-// until the reply starts 51 06; byte[11] = battery %. If the dongle stalls (seen after sleep), re-enumerate
-// it once (= replug), retry after 3 s, else show a "replug" warning.
+// Mouse Battery: menu-bar battery for Keychron mice on the 1K "Keychron Link" 2.4G dongle (3434:d030 Type-A,
+// 3434:d031 Type-C): M1, M2, M2 mini, M3, M3 mini, M6, M7. Tested on an M6 on d031.
+// Protocol (verified against launcher.keychron.com, 6-Dec): feature report 0x51 [06, 0…], then get 0x51 until the
+// reply starts 51 06. Reply: [2] 01 = ok, [4..5] mouse vendor id (LE, 3434), [6..7] mouse product id (LE, names
+// the model), [11] battery %, [12] 01 = charging. Model table + the ok/vendor checks: Wireless-Device-Battery-
+// Monitor (github.com/krisgfx9/Wireless-Device-Battery-Monitor, src/drivers/keychron.cpp, "PollLegacy").
+// If the dongle stalls (seen after sleep), re-enumerate it once (= replug), retry after 3 s, else warn.
 // `MouseBattery --read` prints one reading and exits (CLI check).
 import AppKit
 import IOKit.hid
 import ServiceManagement
 
-let VID = 0x3434, PID = 0xd031
+let VID = 0x3434, DONGLE_PIDS = [0xd030, 0xd031]
+let dongleMatch = DONGLE_PIDS.map { [kIOHIDVendorIDKey: VID, kIOHIDProductIDKey: $0, kIOHIDPrimaryUsagePageKey: 0x8C] } as CFArray
+
+func modelName(_ pid: Int) -> String {
+    switch pid {
+    case 0xd032, 0xd033: return "Keychron M3"
+    case 0xd035: return "Keychron M1"
+    case 0xd036, 0xd03e: return "Keychron M3 mini"
+    case 0xd03b: return "Keychron M2"
+    case 0xd03d: return "Keychron M2 mini"
+    case 0xd03f: return "Keychron M6"
+    case 0xd044: return "Keychron M7"
+    default: return "Keychron mouse"
+    }
+}
 let barFont = NSFont.menuBarFont(ofSize: 0) // standard menu-bar text size, same as other status items
 
-enum Reading { case ok(Int, charging: Bool), noDongle, noReply }
+enum Reading { case ok(Int, charging: Bool, model: String), noDongle, noReply }
 
 func readBattery() -> Reading {
     let m = IOHIDManagerCreate(kCFAllocatorDefault, 0)
-    IOHIDManagerSetDeviceMatching(m, [kIOHIDVendorIDKey: VID, kIOHIDProductIDKey: PID,
-                                      kIOHIDPrimaryUsagePageKey: 0x8C] as CFDictionary)
+    IOHIDManagerSetDeviceMatchingMultiple(m, dongleMatch)
     IOHIDManagerOpen(m, 0)
     defer { IOHIDManagerClose(m, 0) }
     guard let dev = (IOHIDManagerCopyDevices(m) as? Set<IOHIDDevice>)?.first else { return .noDongle }
@@ -25,7 +41,9 @@ func readBattery() -> Reading {
     for _ in 0..<20 { // dongle may still hold a stale reply to another command; wait for ours
         var len = buf.count
         if IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 0x51, &buf, &len) == kIOReturnSuccess,
-           buf[0] == 0x51, buf[1] == 0x06, buf[11] <= 100 { return .ok(Int(buf[11]), charging: buf[12] == 1) } // [12] 01 = charging (seen 6-Dec)
+           buf[0] == 0x51, buf[1] == 0x06, buf[2] == 0x01, Int(buf[4]) | Int(buf[5]) << 8 == VID, buf[11] <= 100 {
+            return .ok(Int(buf[11]), charging: buf[12] == 1, model: modelName(Int(buf[6]) | Int(buf[7]) << 8))
+        }
         usleep(20_000)
     }
     return .noReply
@@ -90,6 +108,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var last: (pct: Int, at: Date)?
+    var model = "Keychron mouse" // from the last polled reply; pushed reports don't carry it
     var reconnecting = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -124,8 +143,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // callback keeps working across replug / re-enumerate. The polled reads stay as a fallback + stuck-dongle check.
     let listener = IOHIDManagerCreate(kCFAllocatorDefault, 0)
     func listen() {
-        IOHIDManagerSetDeviceMatching(listener, [kIOHIDVendorIDKey: VID, kIOHIDProductIDKey: PID,
-                                                 kIOHIDPrimaryUsagePageKey: 0x8C] as CFDictionary)
+        IOHIDManagerSetDeviceMatchingMultiple(listener, dongleMatch)
         IOHIDManagerRegisterInputReportCallback(listener, { ctx, _, _, _, _, rep, len in
             guard len >= 6, rep[0] == 0x54, rep[1] == 0xe2, rep[5] <= 100, let ctx else { return }
             Unmanaged<App>.fromOpaque(ctx).takeUnretainedValue().update(pct: Int(rep[5]), charging: rep[4] == 1)
@@ -136,7 +154,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func update(pct: Int, charging: Bool) {
         last = (pct, Date())
-        show(pct: pct, charging: charging, line: "Keychron M6: \(pct)%\(charging ? " (charging)" : "") · read \(time(Date()))")
+        show(pct: pct, charging: charging, line: "\(model): \(pct)%\(charging ? " (charging)" : "") · read \(time(Date()))")
     }
 
     func menuWillOpen(_ m: NSMenu) { refresh() }
@@ -151,7 +169,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refresh(allowReconnect: Bool = true) {
         guard !reconnecting else { return }
         switch readBattery() {
-        case .ok(let p, let charging):
+        case .ok(let p, let charging, let m):
+            model = m
             update(pct: p, charging: charging)
         case .noDongle:
             warn("Keychron Link dongle not found")
@@ -163,7 +182,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func reconnect() {
         reconnecting = true
         status.title = "Reconnecting dongle…"
-        _ = reenumerateUSB(Int32(VID), Int32(PID))
+        DONGLE_PIDS.forEach { _ = reenumerateUSB(Int32(VID), Int32($0)) } // only the plugged-in one exists
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             self.reconnecting = false
             self.refresh(allowReconnect: false)
