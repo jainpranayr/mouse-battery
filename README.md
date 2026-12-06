@@ -84,3 +84,7 @@ re-enumerates the dongle through IOKit's `USBDeviceReEnumerate`, which doesn't n
 The model table and the reply checks come from
 [Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor), a Windows tray app
 that covers many more devices. No code was copied, only the protocol facts it documents.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
