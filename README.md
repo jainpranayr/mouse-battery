@@ -27,12 +27,13 @@ Not supported:
 - The icon is a mouse that fills from the bottom to the charge level: **red** below 10%, **amber** below 30%,
   **green** otherwise. A bolt on its edge means it's charging. The percentage is shown next to it.
 - Updates the moment you plug in, unplug, or the level changes. The dongle pushes those events, and the app
-  listens for them.
+  listens for them. It also notices when the dongle is plugged in or removed, and when the mouse is connected
+  by cable.
 - If the dongle stops answering battery requests, the icon shows a warning and the menu says
   "Battery unavailable — replug the dongle". The mouse itself keeps working: moving it only needs a one-way
   link, while battery needs the dongle to get a reply from the mouse. When this happens, Keychron's own
-  launcher usually can't connect either. "Reconnect dongle" in the menu reconnects it by hand.
-- Menu: status line · Reconnect dongle · Quit.
+  launcher usually can't connect either. Moving the mouse sometimes brings it back after a short while.
+- Menu: status line · Quit.
 - Adds itself to Login Items on first launch. Turn that off in System Settings → General → Login Items.
 - Opening the app while it's running quits it, so Spotlight works as an on/off toggle.
 
@@ -74,13 +75,20 @@ by watching launcher.keychron.com:
 |---|---|---|
 | Ask for battery | set feature `0x51` | `06 00 …` (20 bytes) |
 | Answer | get feature `0x51` | `51 06 01 00 <vid lo> <vid hi> <pid lo> <pid hi> …`, byte 11 = %, byte 12 = `01` while charging. The vendor/product ID belongs to the mouse and names the model (`D03F` = M6) |
-| Pushed on change | input `0x54` | `54 e2 01 01 <state> <pct> …`, state `00` battery / `01` charging / `02` unplug transition |
+| Pushed on change | input `0x54` | `54 e2 01 <b3> <state> <pct> …`, state `00` battery / `01` charging / `02` unplug transition. Byte 3 flips between `01` and `02`, and an all-zero `54 00 …` frame also appears; their meaning is unknown and the app ignores them |
 
-The app reads the battery at launch, when you open the menu, 5 s after the Mac wakes, and every 15 minutes as
-a fallback. Between those reads it relies on the pushed `0x54` reports. When a read gets no answer, it
-shows the warning. "Reconnect dongle" re-enumerates the dongle through IOKit's `USBDeviceReEnumerate`, which
-doesn't need root. It doesn't run automatically, because it didn't fix a dongle that had stopped answering and it
-drops the mouse for about a second.
+One IOKit HID manager watches the dongle and the mouse's own USB product IDs:
+
+- **Dongle appears** (launch, plug-in, another port, re-enumeration after sleep): read the battery.
+- **Dongle disappears:** show "Keychron Link dongle not found".
+- **Pushed `0x54` report:** update the level and charging state.
+- **Mouse appears on USB** (plugged in by cable): show it as charging. On a data cable the mouse switches to a
+  wired connection, and the answer's byte 12 then stays `00` even though the pushed state says charging. A
+  cabled mouse is on USB power, so its presence is the reliable signal.
+
+The app also reads when you open the menu, and every 15 minutes. That 15-minute read is what notices a dongle
+that has stopped answering, because a silent dongle pushes nothing. Re-enumerating the dongle from software
+didn't bring a silent dongle back, so the app doesn't try.
 
 ## Credits
 

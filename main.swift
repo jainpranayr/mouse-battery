@@ -5,14 +5,15 @@
 // the model), [11] battery %, [12] 01 = charging. Model table + the ok/vendor checks: Wireless-Device-Battery-
 // Monitor (github.com/krisgfx9/Wireless-Device-Battery-Monitor, src/drivers/keychron.cpp, "PollLegacy").
 // If the dongle stops answering (seen 6-Dec: even launcher.keychron.com could not connect while the mouse kept working),
-// show a warning. No automatic re-enumerate: it did not help and dropped the mouse for ~1 s on every poll.
+// show a warning. Re-enumerating the dongle from software did not fix that, so the app doesn't try.
 // `MouseBattery --read` prints one reading and exits (CLI check).
 import AppKit
 import IOKit.hid
 import ServiceManagement
 
 let VID = 0x3434, DONGLE_PIDS = [0xd030, 0xd031]
-let dongleMatch = DONGLE_PIDS.map { [kIOHIDVendorIDKey: VID, kIOHIDProductIDKey: $0, kIOHIDPrimaryUsagePageKey: 0x8C] } as CFArray
+// The mice's own product ids (reply bytes 6..7); the same id shows up on USB when the mouse is plugged in by cable.
+let MOUSE_PIDS = [0xd032, 0xd033, 0xd035, 0xd036, 0xd03b, 0xd03d, 0xd03e, 0xd03f, 0xd044]
 
 func modelName(_ pid: Int) -> String {
     switch pid {
@@ -26,16 +27,25 @@ func modelName(_ pid: Int) -> String {
     default: return "Keychron mouse"
     }
 }
-let barFont = NSFont.menuBarFont(ofSize: 0) // standard menu-bar text size, same as other status items
+let barFont = NSFont.menuBarFont(ofSize: 12) // a notch under the standard menu-bar size (~14), to sit tight next to the icon
 
 enum Reading { case ok(Int, charging: Bool, model: String), noDongle, noReply }
 
-func readBattery() -> Reading {
+// One HID manager watches the dongle's vendor interface (page 0x8C) and the mouse itself on a USB cable.
+func makeHIDManager() -> IOHIDManager {
     let m = IOHIDManagerCreate(kCFAllocatorDefault, 0)
-    IOHIDManagerSetDeviceMatchingMultiple(m, dongleMatch)
-    IOHIDManagerOpen(m, 0)
-    defer { IOHIDManagerClose(m, 0) }
-    guard let dev = (IOHIDManagerCopyDevices(m) as? Set<IOHIDDevice>)?.first else { return .noDongle }
+    let dongle = DONGLE_PIDS.map { [kIOHIDVendorIDKey: VID, kIOHIDProductIDKey: $0, kIOHIDPrimaryUsagePageKey: 0x8C] }
+    let wired = MOUSE_PIDS.map { [kIOHIDVendorIDKey: VID, kIOHIDProductIDKey: $0] }
+    IOHIDManagerSetDeviceMatchingMultiple(m, (dongle + wired) as CFArray)
+    return m
+}
+
+func isDongle(_ dev: IOHIDDevice) -> Bool {
+    DONGLE_PIDS.contains(IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? Int ?? 0)
+}
+
+func readBattery(_ dev: IOHIDDevice?) -> Reading {
+    guard let dev else { return .noDongle }
     let out: [UInt8] = [0x51, 0x06] + [UInt8](repeating: 0, count: 19)
     guard IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, 0x51, out, out.count) == kIOReturnSuccess else { return .noReply }
     var buf = [UInt8](repeating: 0, count: 21)
@@ -54,7 +64,8 @@ func readBattery() -> Reading {
 // while charging a big bolt overlaps the bottom-right edge with a cut-out halo.
 // Drawn at display time so labelColor follows the light/dark menu bar.
 func mouseIcon(pct: Int, charging: Bool) -> NSImage {
-    let img = NSImage(size: NSSize(width: 22, height: 18), flipped: false) { _ in
+    // 17 pt wide on battery; 22 pt while charging so the bolt has room on the right; + 4 pt gap before the percentage.
+    let img = NSImage(size: NSSize(width: (charging ? 22 : 17) + 4, height: 18), flipped: false) { _ in
         let fg = NSColor.labelColor
         let fill: NSColor = pct < 10 ? .systemRed : pct < 30 ? .systemOrange : .systemGreen // level only; the bolt shows charging
         let body = NSRect(x: 5.5, y: 1.5, width: 11, height: 15)
@@ -102,7 +113,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--icon") {
 }
 
 if CommandLine.arguments.contains("--read") {
-    print(readBattery()); exit(0)
+    let m = makeHIDManager()
+    IOHIDManagerOpen(m, 0)
+    print(readBattery((IOHIDManagerCopyDevices(m) as? Set<IOHIDDevice>)?.first(where: isDongle))); exit(0)
 }
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -110,20 +123,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var last: (pct: Int, at: Date)?
     var model = "Keychron mouse" // from the last polled reply; pushed reports don't carry it
-    var reconnecting = false
+    let hid = makeHIDManager()
+    var dongle: IOHIDDevice? // set/cleared by the matching/removal callbacks
+    // Charging = the dongle's flag OR the mouse on a USB cable. On a data cable the mouse goes wired and the polled
+    // reply's byte 12 stays 00 while the pushed state says 01 (seen 7-Dec), so the flag alone would flip the bolt off
+    // on the next poll. A cabled mouse is on USB power, so its presence is the reliable signal.
+    var dongleCharging = false
+    var wired = Set<ObjectIdentifier>() // the cabled mouse's HID interfaces (it exposes several)
+    var warning: String? // set while the battery can't be read; a cable change must not hide it
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let menu = NSMenu()
         menu.delegate = self
         menu.addItem(status)
         menu.addItem(.separator())
-        let reconnectItem = NSMenuItem(title: "Reconnect dongle", action: #selector(reconnectNow), keyEquivalent: "r")
-        reconnectItem.target = self
-        menu.addItem(reconnectItem)
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApp.terminate), keyEquivalent: "q"))
         item.menu = menu
         item.autosaveName = "mousebattery" // remembers the ⌘-drag position
         item.button?.imagePosition = .imageLeading
+        item.button?.imageHugsTitle = true // no extra gap between the icon and the percentage
 
         // Login Item: register once; afterwards System Settings owns the on/off switch.
         if !UserDefaults.standard.bool(forKey: "loginItemRegistered") {
@@ -131,31 +149,51 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(true, forKey: "loginItemRegistered")
         }
 
+        // Fallback only: a dongle that stopped answering sends no pushes, so this is what notices it.
         Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in self?.refresh() }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self?.refresh() } // let USB settle after wake
-        }
-        listen()
-        refresh()
+        startHID()
+        if dongle == nil { warn("Keychron Link dongle not found") }
     }
 
-    // Event-driven: the dongle pushes input report 0x54 `54 e2 01 01 <state> <pct> …` whenever charging state or %
-    // changes (state 00 = on battery, 01 = charging, 02 = brief transition on unplug; seen 6-Dec). A manager-level
-    // callback keeps working across replug / re-enumerate. The polled reads stay as a fallback + "not answering" check.
-    let listener = IOHIDManagerCreate(kCFAllocatorDefault, 0)
-    func listen() {
-        IOHIDManagerSetDeviceMatchingMultiple(listener, dongleMatch)
-        IOHIDManagerRegisterInputReportCallback(listener, { ctx, _, _, _, _, rep, len in
-            guard len >= 6, rep[0] == 0x54, rep[1] == 0xe2, rep[5] <= 100, let ctx else { return }
-            Unmanaged<App>.fromOpaque(ctx).takeUnretainedValue().update(pct: Int(rep[5]), charging: rep[4] == 1)
-        }, Unmanaged.passUnretained(self).toOpaque())
-        IOHIDManagerScheduleWithRunLoop(listener, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) // also while menu is open
-        IOHIDManagerOpen(listener, 0)
+    // Event-driven, all on one manager:
+    // - dongle appears (launch, plug-in, port change, re-enumeration after wake) → read it;
+    // - dongle disappears → warn;
+    // - the dongle pushes input report 0x54 `54 e2 01 <b3> <state> <pct> …` whenever charging state or % changes
+    //   (state 00 = on battery, 01 = charging, 02 = brief transition on unplug; seen 6-Dec). Byte 3 flips 01/02 and an
+    //   all-zero `54 00 …` frame also shows up; their meaning is unknown, so they are ignored.
+    static func from(_ ctx: UnsafeMutableRawPointer?) -> App { Unmanaged<App>.fromOpaque(ctx!).takeUnretainedValue() }
+
+    func startHID() {
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterDeviceMatchingCallback(hid, { ctx, _, _, dev in
+            let a = App.from(ctx)
+            if isDongle(dev) { a.dongle = dev; a.refresh() } else { a.wired.insert(ObjectIdentifier(dev)); a.render() }
+        }, me)
+        IOHIDManagerRegisterDeviceRemovalCallback(hid, { ctx, _, _, dev in
+            let a = App.from(ctx)
+            if a.dongle === dev { a.dongle = nil; a.warn("Keychron Link dongle not found") }
+            else { a.wired.remove(ObjectIdentifier(dev)); a.render() }
+        }, me)
+        IOHIDManagerRegisterInputReportCallback(hid, { ctx, _, _, _, _, rep, len in
+            guard len >= 6, rep[0] == 0x54, rep[1] == 0xe2, rep[5] <= 100 else { return }
+            App.from(ctx).update(pct: Int(rep[5]), charging: rep[4] == 1)
+        }, me)
+        IOHIDManagerScheduleWithRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) // also while menu is open
+        IOHIDManagerOpen(hid, 0)
     }
 
     func update(pct: Int, charging: Bool) {
         last = (pct, Date())
-        show(pct: pct, charging: charging, line: "\(model): \(pct)%\(charging ? " (charging)" : "") · read \(time(Date()))")
+        dongleCharging = charging
+        warning = nil
+        render()
+    }
+
+    func render() {
+        guard warning == nil, let last else { return }
+        let charging = dongleCharging || !wired.isEmpty
+        show(pct: last.pct, charging: charging,
+             line: "\(model): \(last.pct)%\(charging ? " (charging)" : "") · read \(time(last.at))")
     }
 
     func menuWillOpen(_ m: NSMenu) { refresh() }
@@ -165,11 +203,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.terminate(nil); return false
     }
 
-    @objc func reconnectNow() { reconnect() }
-
     func refresh() {
-        guard !reconnecting else { return }
-        switch readBattery() {
+        switch readBattery(dongle) {
         case .ok(let p, let charging, let m):
             model = m
             update(pct: p, charging: charging)
@@ -180,27 +215,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func reconnect() {
-        reconnecting = true
-        status.title = "Reconnecting dongle…"
-        DONGLE_PIDS.forEach { _ = reenumerateUSB(Int32(VID), Int32($0)) } // only the plugged-in one exists
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            self.reconnecting = false
-            self.refresh()
-        }
-    }
-
     func show(pct: Int, charging: Bool, line: String) {
         status.title = line
         item.button?.image = mouseIcon(pct: pct, charging: charging)
         let color: NSColor = pct < 10 ? .systemRed : pct < 30 ? .systemOrange : .labelColor // same thresholds as the icon
-        item.button?.attributedTitle = NSAttributedString(string: " \(pct)%", attributes: [.foregroundColor: color, .font: barFont])
+        item.button?.attributedTitle = NSAttributedString(string: "\(pct)%", attributes: [.foregroundColor: color, .font: barFont])
     }
 
     func warn(_ msg: String) {
+        warning = msg
         status.title = msg + (last.map { " · last \($0.pct)% at \(time($0.at))" } ?? "")
         item.button?.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: msg)
-        item.button?.attributedTitle = NSAttributedString(string: last.map { " \($0.pct)%" } ?? "", attributes: [.font: barFont])
+        item.button?.attributedTitle = NSAttributedString(string: last.map { "\($0.pct)%" } ?? "", attributes: [.font: barFont])
     }
 
     func time(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }

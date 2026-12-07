@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 APP="build/Mouse Battery.app"
 rm -rf build && mkdir -p "$APP/Contents/MacOS"
-swiftc -O -import-objc-header reenum.h main.swift -o "$APP/Contents/MacOS/MouseBattery"
+swiftc -O main.swift -o "$APP/Contents/MacOS/MouseBattery"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -14,8 +14,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleName</key><string>Mouse Battery</string>
   <key>CFBundleExecutable</key><string>MouseBattery</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>1.3</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
@@ -26,6 +26,5 @@ if [ "${1:-}" = "--zip" ]; then # release artifact only, no install
 fi
 pkill -x MouseBattery || true
 rm -rf /Applications/"Mouse Battery.app"
-defaults delete com.pranay.mousebattery loginItemRegistered 2>/dev/null || true  # re-register Login Item at the install path
 ditto "$APP" /Applications/"Mouse Battery.app"
 open /Applications/"Mouse Battery.app"
